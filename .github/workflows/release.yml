@@ -1,0 +1,56 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build universal binary
+        run: make universal
+
+      - name: Smoke test
+        run: |
+          file siri-say
+          lipo -archs siri-say
+          ./siri-say --help
+
+      - name: Package
+        id: package
+        run: |
+          VERSION="${GITHUB_REF_NAME//\//-}"
+          ASSET="siri-say-${VERSION}-macos-universal.tar.gz"
+
+          tar -czf "$ASSET" siri-say
+          shasum -a 256 "$ASSET" > "$ASSET.sha256"
+
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: siri-say-macos-universal
+          path: |
+            ${{ steps.package.outputs.asset }}
+            ${{ steps.package.outputs.asset }}.sha256
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            "${{ steps.package.outputs.asset }}" \
+            "${{ steps.package.outputs.asset }}.sha256"
