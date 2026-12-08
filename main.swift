@@ -23,6 +23,7 @@ func usage() -> Never {
       -o, --output-file F   Write audio to F instead of speaking (.aiff .wav .caf .m4a).
       -f, --input-file F    Read text from F ('-' for stdin).
           --siri            Only consider Siri voices (with -v, or for listing with -v ?).
+          --personal        Use your Personal Voice (macOS 14+, asks permission once).
       -l, --list            List voices (same as -v ?).
       -h, --help            Show this help.
 
@@ -36,7 +37,14 @@ func isSiri(_ v: AVSpeechSynthesisVoice) -> Bool {
     v.identifier.lowercased().contains(".siri.")
 }
 
+func isPersonal(_ v: AVSpeechSynthesisVoice) -> Bool {
+    guard #available(macOS 14, *) else { return false }
+
+    return v.voiceTraits.contains(.isPersonalVoice)
+}
+
 func qualityLabel(_ v: AVSpeechSynthesisVoice) -> String {
+    if isPersonal(v) { return "personal" }
     if isSiri(v) { return "siri" }
     switch v.quality {
     case .premium: return "premium"
@@ -59,6 +67,7 @@ var volume: Float = 1.0
 var outputPath: String?
 var inputPath: String?
 var siriOnly = false
+var personalOnly = false
 var listOnly = false
 var words: [String] = []
 
@@ -95,6 +104,7 @@ while !args.isEmpty {
     case "-o", "--output-file": outputPath = next(a)
     case "-f", "--input-file": inputPath = next(a)
     case "--siri": siriOnly = true
+    case "--personal": personalOnly = true
     case "-l", "--list": listOnly = true
     case "--": words.append(contentsOf: args); args.removeAll()
     default:
@@ -102,6 +112,36 @@ while !args.isEmpty {
         words.append(a)
     }
 }
+
+// MARK: - Personal Voice
+
+// Personal voices only appear in the voice list once the user has allowed this process
+// to use them. Spin the run loop while waiting, as the callback may arrive on main.
+func requestPersonalVoice() {
+    guard #available(macOS 14, *) else { fail("Personal Voice needs macOS 14 or newer") }
+
+    var status: AVSpeechSynthesizer.PersonalVoiceAuthorizationStatus?
+    AVSpeechSynthesizer.requestPersonalVoiceAuthorization { status = $0 }
+
+    let deadline = Date().addingTimeInterval(120)
+    while status == nil && Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+    }
+
+    switch status {
+    case .authorized: return
+    case .denied:
+        fail("Personal Voice access denied. Allow it in System Settings → Privacy & Security → Personal Voice")
+    case .unsupported:
+        fail("Personal Voice isn't supported on this Mac")
+    case .notDetermined, nil:
+        fail("Personal Voice permission was not granted (no prompt answered)")
+    @unknown default:
+        fail("Personal Voice unavailable")
+    }
+}
+
+if personalOnly { requestPersonalVoice() }
 
 // MARK: - Voices
 
@@ -111,16 +151,27 @@ while !args.isEmpty {
 func loadVoices() -> [AVSpeechSynthesisVoice] {
     let sel = NSSelectorFromString("_speechVoicesIncludingSiri")
     let cls: AnyObject = AVSpeechSynthesisVoice.self
+    var list = AVSpeechSynthesisVoice.speechVoices()
     if cls.responds(to: sel),
-       let list = cls.perform(sel)?.takeUnretainedValue() as? [AVSpeechSynthesisVoice],
-       !list.isEmpty {
-        return list
+       let siri = cls.perform(sel)?.takeUnretainedValue() as? [AVSpeechSynthesisVoice] {
+        let known = Set(list.map(\.identifier))
+        list += siri.filter { !known.contains($0.identifier) }
     }
-    return AVSpeechSynthesisVoice.speechVoices()
+
+    return list
 }
 
 let allVoices = loadVoices()
-let candidates = siriOnly ? allVoices.filter(isSiri) : allVoices
+let candidates: [AVSpeechSynthesisVoice] = {
+    if personalOnly { return allVoices.filter(isPersonal) }
+    if siriOnly { return allVoices.filter(isSiri) }
+
+    return allVoices
+}()
+
+if personalOnly && candidates.isEmpty {
+    fail("no Personal Voice found. Create one in System Settings → Accessibility → Personal Voice")
+}
 
 if listOnly || voiceQuery == "?" {
     let sorted = candidates.sorted {
@@ -132,7 +183,7 @@ if listOnly || voiceQuery == "?" {
         let q = qualityLabel(v).padding(toLength: 9, withPad: " ", startingAt: 0)
         print("\(name) \(lang) \(q) \(v.identifier)")
     }
-    if candidates.filter(isSiri).isEmpty {
+    if !personalOnly && candidates.filter(isSiri).isEmpty {
         FileHandle.standardError.write(Data("""
         siri-say: no Siri voices found. Download one in System Settings → Accessibility →
         Spoken Content → System Voice → Manage Voices… (they're listed as "Siri Voice N").\n
@@ -153,6 +204,8 @@ func pickVoice() -> AVSpeechSynthesisVoice? {
         if let v = partial.max(by: { rank($0) < rank($1) }) { return v }
         fail("voice '\(voiceQuery!)' not found (use -v ? to list)")
     }
+    if personalOnly { return candidates.first }
+
     // Default: best Siri voice matching the current locale, then language, then any Siri voice.
     let locale = Locale.current
     let full = locale.identifier.replacingOccurrences(of: "_", with: "-").lowercased()

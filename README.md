@@ -14,8 +14,10 @@ make && make install
 
 ```sh
 siri-say "Hello"
-siri-say -v ?                     # list voices
-siri-say -v Zoe -r 200 "Faster"
+siri-say -v ?                     # list All voices
+siri-say --siri -v ?              # list only Siri voices 
+siri-say -v "Voice 4" -r 200 "Faster"
+siri-say --personal "In my own voice"   # macOS 14+
 siri-say -o out.m4a "Save to file"
 echo "From stdin" | siri-say
 ```
